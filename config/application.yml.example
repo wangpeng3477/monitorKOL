@@ -1,0 +1,179 @@
+# 本地配置模板。
+#
+# 用法：
+#   cp config/application.yml.example config/application.yml
+#   然后把下面的值填成真实的，并执行 chmod 600 config/application.yml
+#
+# Spring Boot 会自动加载 ./config/application.yml（优先级高于 jar 内的配置），
+# 不需要任何启动参数，也不用每次在 shell 里 export。
+#
+# config/application.yml 已加入 .gitignore，不会被提交。
+# 注意：cookie 是账号级会话凭证，泄露等同于账号被接管，不要贴进聊天或提交仓库。
+
+bn:
+  # 带单员 portfolioId，从带单页 URL 末尾取
+  # https://www.binance.com/zh-CN/copy-trading/lead-details/5075281354358777856
+  #
+  # 只监控一个用 portfolio-id：
+  #   portfolio-id: 5075281354358777856
+  # 监控多个用 portfolio-ids（两者会取并集去重）：
+  portfolio-ids:
+    - 5075281354358777856
+
+  # 浏览器 DevTools 里 Copy as cURL 后，-b 参数的完整内容
+  cookie: "把完整 Cookie 串粘贴到这里"
+
+  # 请求头 csrftoken 的值
+  csrf-token: "把 csrftoken 粘贴到这里"
+
+  # 轮询间隔（毫秒），默认 5 分钟。低于 60000 容易触发 WAF 风控
+  interval-ms: 300000
+
+  # 每次拉取回溯多少小时
+  lookback-hours: 24
+  page-size: 50
+
+  # 去重状态文件，删掉即重新建立基线
+  state-file: ./binance-lead-monitor-state.json
+
+  # HTTP 代理（国内必填）。www.binance.com 的 DNS 在国内被污染，
+  # 会解析到无关 IP 导致 No route to host，只有走代理才能连通。
+  # Clash 默认 7890，Surge 一般 6152。留空则直连。
+  proxy-host: "127.0.0.1"
+  proxy-port: 7890
+  # 本地代理一般不需要认证，留空即可
+  proxy-username: ""
+  proxy-password: ""
+
+  # 通知渠道：每个平台独立配置，填了 url 即启用，可同时开多个。
+  # 全部留空则只打印到日志。
+  notify:
+    # 通知是否走代理。飞书/钉钉能直连，本地 OneBot 必须直连，一般保持 false
+    via-proxy: false
+
+    # 飞书 / Lark
+    lark:
+      url: "https://open.larksuite.com/open-apis/bot/v2/hook/xxxx"
+
+    # 钉钉。secret 是安全设置选「加签」时给的 SEC 开头字符串；
+    # 若用「自定义关键词」模式，secret 留空，并把关键词设为「带单监控」
+    dingtalk:
+      url: ""
+      secret: ""
+
+    # QQ 群，需先本地跑 OneBot 11 实现（NapCat 默认 HTTP 端口 3000）
+    qq:
+      url: ""
+      group-id: ""
+      token: ""
+
+    # 通用 {"text":"..."}，用于自建接收端
+    raw:
+      url: ""
+
+  # 首次接入设为 true，打印接口原始响应用于核对字段名
+  dump-raw: false
+  # 每次启动在日志里输出一条自检信息（含最新一条操作），确认服务与接口正常。
+  # 只打日志、不推群，也不写入去重库，不影响后续新增判断
+  notify-on-startup: true
+
+# ============================================================
+# HTX 自动跟单
+#
+# 这是会动真钱的模块，两道开关都放开后才会向交易所提交真实委托：
+#   enabled: true + dry-run: false
+#
+# 建议的放开顺序：
+#   1. enabled=true, dry-run=true  跑几天，看群里推送的换算结果是否符合预期
+#   2. 确认换算无误后再把 dry-run 改成 false
+#
+# 上线前务必了解的风险：
+#   · 开仓信号是无条件跟随的，带单员判断失误会被原样复制到你的账户
+#   · 平仓依赖本进程不掉线。进程挂掉期间发生的平仓信号，重启后会因超过
+#     max-signal-age-ms 被跳过，从而在账户里留下无人看管的裸仓
+#   · 数据源是币安站内未公开接口，接口一改就断供，断供期间同样留裸仓
+#   · 轮询间隔 5 分钟意味着跟单价格必然滞后于带单员，滑点无法避免
+#   · HTX 只有部分币安标的的对应合约，缺失的会跳过，导致仓位组合和带单员不一致
+# ============================================================
+htx:
+  # 总开关
+  enabled: false
+  # 演练模式：只推演不下单
+  dry-run: true
+
+  # HTX API Key。创建时只勾「合约交易」，绝对不要勾提币权限。
+  # 建议同时绑定本机出口 IP 白名单
+  access-key: ""
+  secret-key: ""
+
+  base-url: "https://api.hbdm.com"
+  # 是否复用 bn.proxy-* 访问 HTX。国内一般可直连，连不上再设为 true
+  via-proxy: false
+
+  # cross 全仓 / isolated 逐仓
+  margin-mode: cross
+  # 期望杠杆。v5 下单参数里没有杠杆，是合约维度的独立设置；
+  # 程序只读交易所实际值用于换算并在不一致时告警，不会自动修改
+  lever-rate: 5
+  # v5 的委托类型（下单参数 type），只支持 market / limit / post_only。
+  # ioc/fok 属于 time_in_force，opponent/optimal_N 属于 price-match
+  order-price-type: market
+  # 最优档位报价（v5 的 price_match）：opponent / optimal_5 / optimal_10 / optimal_20，
+  # 与限价 price 互斥。留空即可
+  price-match: ""
+
+  # 换算方式：
+  #   equity_percent  按账户权益百分比投保证金，完全忽略带单员仓位（默认）
+  #   ratio           按带单员数量的比例跟
+  #   fixed_notional  每单固定名义金额
+  sizing-mode: equity_percent
+
+  # equity_percent 模式：单笔保证金占账户权益的百分比。
+  # 注意 20% × 5x 意味着单笔名义敞口就等于账户全部权益，
+  # 多笔叠加后是数倍权益的敞口，反向行情很容易触及强平。
+  # 想让名义敞口只占权益 20%，这里填 4
+  equity-percent: 20
+  # 演练且未配 API Key 时假定的权益（USDT），只为看换算结果，实盘不参与计算
+  dry-run-equity-usdt: 1000
+
+  # ratio 模式：带单员 1 个币，我跟 0.01 个
+  ratio: 0.01
+  # fixed_notional 模式：每单名义金额（USDT）
+  fixed-notional-usdt: 50
+  # 单笔名义金额上限（USDT），超出按上限截断。填 0 表示不限。
+  # equity_percent 模式下敞口已由权益推导，一般填 0
+  max-notional-usdt: 0
+
+  # 收到平仓信号时平多少：
+  #   full   平掉该方向全部持仓（默认），走 /v5/trade/position 市价全平，
+  #          请求不带张数所以没有竞态；该接口恒为市价
+  #   sized  按开仓那套换算算出张数再平（/v5/trade/order + reduce_only），与可平量取小
+  close-mode: full
+
+  # 名义金额→张数的取整方式。v5 只接受整数张，没有按 USDT 下单的参数：
+  #   up       向上取整（默认），保证金不够会自动往下压张数
+  #   nearest  就近取整
+  #   down     向下取整，绝不超目标但可能明显少下
+  volume-rounding: up
+  # 往下压张数时留的保证金余量，给手续费与滑点，默认 2%
+  margin-buffer-rate: 0.02
+
+  # 信号有效期（毫秒），默认 10 分钟。超时只通知不跟单
+  max-signal-age-ms: 600000
+
+  # 只跟这些带单员的信号，留空表示监控到的所有人都跟。
+  # 监控多人但只跟一人时填这里；多人同时跟单会共用仓位互相干扰
+  follow-portfolio-ids:
+    - 5075281354358777856
+
+  # 只跟这些币安标的，留空不限制。强烈建议先只放主流币
+  symbol-whitelist:
+    - BTCUSDT
+    - ETHUSDT
+    - SOLUSDT
+  # 排除名单，优先级高于白名单
+  symbol-blacklist: []
+  # 币种映射覆盖。默认规则 BTCUSDT → BTC-USDT，
+  # 遇到倍数标的需手动指定
+  symbol-mapping: {}
+    # 1000PEPEUSDT: PEPE-USDT

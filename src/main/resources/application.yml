@@ -1,0 +1,179 @@
+spring:
+  application:
+    name: binance-lead-monitor
+  main:
+    # 非 web 应用，靠 @Scheduled 调度线程保持存活
+    web-application-type: none
+    banner-mode: off
+
+logging:
+  level:
+    root: info
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} %-5level %msg%n"
+
+bn:
+  # 带单员 portfolioId，从带单页 URL 里取。
+  # 只监控一个用 portfolio-id，多个用 portfolio-ids 列表，两者会取并集去重
+  portfolio-id: ${BN_PORTFOLIO_ID:}
+  portfolio-ids: ${BN_PORTFOLIO_IDS:}
+  # 带单员名字覆盖项。默认自动从币安接口取昵称，只有想用自己的叫法时才填：
+  #   portfolio-labels:
+  #     "5075281354358777856": 老熬
+  portfolio-labels: {}
+  # 以下两项是账号级凭证，只从环境变量注入，不要写死在这里
+  cookie: ${BN_COOKIE:}
+  csrf-token: ${BN_CSRF_TOKEN:}
+
+  # 轮询间隔（毫秒），默认 5 分钟。低于 60000 容易触发 WAF 风控
+  interval-ms: ${BN_INTERVAL_MS:60000}
+  # 每次拉取回溯多少小时
+  lookback-hours: ${BN_LOOKBACK_HOURS:24}
+  page-size: ${BN_PAGE_SIZE:50}
+
+  # 去重状态文件，删掉即重新建立基线
+  state-file: ${BN_STATE_FILE:./binance-lead-monitor-state.json}
+
+  # 拉取成功率统计。每轮覆盖写快照文件，运行中随时 cat 就能看到错误频率；
+  # 每 stats-interval-ms 在日志里打一次汇总；
+  # 窗口内失败率超过 stats-alert-rate 时推群告警（样本不足 3 次不判定）
+  stats-file: ${BN_STATS_FILE:./binance-lead-monitor-stats.json}
+  stats-interval-ms: ${BN_STATS_INTERVAL_MS:3600000}
+  stats-alert-rate: ${BN_STATS_ALERT_RATE:0.5}
+
+  # HTTP 代理。国内网络 www.binance.com 的 DNS 被污染，必须配代理才能连通。
+  # Clash 默认 HTTP 端口 7890，Surge 一般 6152，按自己的工具填。
+  # 留空表示直连；国内需填代理地址，如 Clash 默认 127.0.0.1
+  proxy-host: ${BN_PROXY_HOST:127.0.0.1}
+  proxy-port: ${BN_PROXY_PORT:7890}
+  proxy-username: ${BN_PROXY_USERNAME:}
+  proxy-password: ${BN_PROXY_PASSWORD:}
+
+  # 首次接入设为 true，打印接口原始响应用于核对字段名
+  dump-raw: ${BN_DUMP_RAW:false}
+
+  # 每次启动在日志里输出一条自检信息（含最新一条操作），确认服务与接口正常。
+  # 只打日志、不推群，也不写入去重库，不影响后续新增判断
+  notify-on-startup: ${BN_NOTIFY_ON_STARTUP:true}
+
+  # 通知渠道：每个平台独立配置，填了 url 即启用，可同时开多个。
+  # 全部留空则只打印到日志。
+  notify:
+    # 通知是否走代理。飞书/钉钉一般能直连，本地 OneBot 必须直连，默认关闭
+    via-proxy: ${BN_NOTIFY_VIA_PROXY:false}
+
+    # 飞书 / Lark 自定义机器人
+    lark:
+      enabled: ${BN_LARK_ENABLED:true}
+      url: ${BN_LARK_URL:}
+
+    # 钉钉自定义机器人
+    dingtalk:
+      enabled: ${BN_DINGTALK_ENABLED:true}
+      url: ${BN_DINGTALK_URL:}
+      # 加签密钥（SEC 开头）。安全设置用「自定义关键词」或「IP 白名单」时留空
+      secret: ${BN_DINGTALK_SECRET:}
+
+    # QQ 群，需本地跑 OneBot 11 实现（NapCat / Lagrange）
+    qq:
+      enabled: ${BN_QQ_ENABLED:true}
+      url: ${BN_QQ_URL:}
+      group-id: ${BN_QQ_GROUP_ID:}
+      token: ${BN_QQ_TOKEN:}
+
+    # 通用 {"text":"..."} 格式，用于自建接收端
+    raw:
+      enabled: ${BN_RAW_ENABLED:true}
+      url: ${BN_RAW_URL:}
+
+# ============================================================
+# HTX 自动跟单。会动真钱，默认两道开关都关着：
+#   enabled=false  完全不跟单
+#   dry-run=true   即使启用也只推演不提交委托
+# 两个都放开才会向交易所下真单。
+# ============================================================
+htx:
+  enabled: ${HTX_ENABLED:false}
+  dry-run: ${HTX_DRY_RUN:true}
+
+  # API Key 只需勾「合约交易」权限，绝对不要开提币权限。
+  # 真实值放 config/application.yml 或环境变量，不要写在这里
+  access-key: ${HTX_ACCESS_KEY:}
+  secret-key: ${HTX_SECRET_KEY:}
+  base-url: ${HTX_BASE_URL:https://api.hbdm.com}
+  # 是否复用 bn.proxy-* 访问 HTX。国内一般可直连，连不上再打开
+  via-proxy: ${HTX_VIA_PROXY:false}
+
+  # cross 全仓 / isolated 逐仓
+  margin-mode: ${HTX_MARGIN_MODE:cross}
+  # 期望杠杆。v5 下单参数里没有杠杆，它是合约维度的独立设置。
+  # 程序只读取交易所实际值用于换算，不会自动去改（改杠杆会影响已有持仓强平价），
+  # 不一致时会告警。要真正生效需在 HTX 里调该合约的杠杆
+  lever-rate: ${HTX_LEVER_RATE:5}
+  # v5 的委托类型（对应下单参数 type），只支持 market / limit / post_only。
+  # 注意 ioc/fok 属于 time_in_force，opponent/optimal_N 属于下面的 price-match，
+  # 填错会启动失败
+  order-price-type: ${HTX_ORDER_PRICE_TYPE:market}
+  # 最优档位报价（对应 v5 的 price_match），可选 opponent / optimal_5 / optimal_10 / optimal_20。
+  # 与限价 price 互斥；留空即可，market 已足够保证成交
+  price-match: ${HTX_PRICE_MATCH:}
+
+  # 换算方式：
+  #   equity_percent  按账户权益的百分比投保证金，完全忽略带单员仓位（默认）
+  #   ratio           按带单员数量的比例跟
+  #   fixed_notional  每单固定名义金额
+  sizing-mode: ${HTX_SIZING_MODE:equity_percent}
+
+  # equity_percent 模式：单笔投入的保证金占账户权益的百分比。
+  # 20 表示拿 20% 权益作保证金，配 5x 杠杆后名义敞口 = 权益 × 100%。
+  # 若想让名义敞口只占权益 20%，这里应填 4
+  equity-percent: ${HTX_EQUITY_PERCENT:20}
+  # 演练且未配 API Key 时假定的权益（USDT），仅用于看换算结果，实盘不参与计算
+  dry-run-equity-usdt: ${HTX_DRY_RUN_EQUITY_USDT:1000}
+
+  # ratio 模式：带单员 1 个币，我跟 0.01 个
+  ratio: ${HTX_RATIO:0.01}
+  # fixed_notional 模式：每单名义金额（USDT）
+  fixed-notional-usdt: ${HTX_FIXED_NOTIONAL_USDT:50}
+  # 单笔名义金额上限（USDT），超出按上限截断。填 0 表示不限。
+  # equity_percent 模式下敞口已由权益推导，这道闸门会和它打架，一般填 0
+  max-notional-usdt: ${HTX_MAX_NOTIONAL_USDT:0}
+
+  # 收到平仓信号时平多少：
+  #   full   平掉该方向全部持仓（默认），走 /v5/trade/position 市价全平接口。
+  #          请求不带张数，因此没有「查到的张数下单前已过期」的竞态；
+  #          该接口恒为市价，order-price-type / price-match 对它不生效。
+  #          代价是对方分批止盈时本地一次性走完
+  #   sized  按开仓那套换算算出张数再平（/v5/trade/order + reduce_only），与可平量取小
+  close-mode: ${HTX_CLOSE_MODE:full}
+
+  # 名义金额换算成张数时怎么取整。v5 下单只接受整数张，没有按 USDT 计量的参数，
+  # 所以这一步必然有误差，每张价值越高误差越大（BTC-USDT 一张约 64 USDT）。
+  #   up       向上取整（默认），宁可略超也不少下；保证金不够会自动往下压张数
+  #   nearest  就近取整
+  #   down     向下取整，绝不超目标但每张价值高的标的会明显少下
+  volume-rounding: ${HTX_VOLUME_ROUNDING:up}
+
+  # 保证金安全余量。向上取整后若保证金不够要往下压张数，不能贴着可用保证金算：
+  # 市价单还要扣手续费（吃单约 0.06% 名义），滑点也可能让实际占用高于估算，
+  # 贴着算会被交易所以保证金不足拒单
+  margin-buffer-rate: ${HTX_MARGIN_BUFFER_RATE:0.02}
+
+  # 信号有效期（毫秒），默认 10 分钟。超时的记录只通知不跟单，
+  # 避免重启或断网恢复后一次性在错误价位追一批旧单
+  max-signal-age-ms: ${HTX_MAX_SIGNAL_AGE_MS:600000}
+
+  # 只跟这些带单员的信号，留空表示监控到的所有人都跟。
+  # 监控和跟单是两件事：可以盯多个人看通知，只把其中一个的操作复制到账户。
+  # 多人同时跟单会共用同一套仓位，方向相反时互相对冲、平仓也会互相误平
+  follow-portfolio-ids: ${HTX_FOLLOW_PORTFOLIO_IDS:}
+
+  # 只跟这些币安标的，留空不限制。强烈建议先只放主流币试跑
+  symbol-whitelist: ${HTX_SYMBOL_WHITELIST:}
+  # 排除名单，优先级高于白名单
+  symbol-blacklist: ${HTX_SYMBOL_BLACKLIST:}
+  # 币种映射覆盖。默认规则 BTCUSDT → BTC-USDT，
+  # 遇到 1000PEPEUSDT 这类倍数标的需手动指定，例如：
+  #   symbol-mapping:
+  #     1000PEPEUSDT: PEPE-USDT
+  symbol-mapping: {}

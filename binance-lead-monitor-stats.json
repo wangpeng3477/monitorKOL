@@ -1,0 +1,29 @@
+{
+	"updatedAt":"2026-08-19 15:28:32",
+	"startedAt":"2026-08-19 10:46:00",
+	"uptime":"4 小时 42 分",
+	"traders":{
+		"5075281354358777856":{
+			"name":"熬鹰资本",
+			"attempts":282,
+			"failures":0,
+			"failureRate":"0.0%",
+			"consecutiveFailures":0,
+			"maxConsecutiveFailures":0,
+			"errorCounts":{
+				
+			}
+		},
+		"5108371059752839168":{
+			"name":"鎏渊",
+			"attempts":282,
+			"failures":0,
+			"failureRate":"0.0%",
+			"consecutiveFailures":0,
+			"maxConsecutiveFailures":0,
+			"errorCounts":{
+				
+			}
+		}
+	}
+}

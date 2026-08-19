@@ -1,0 +1,443 @@
+//@version=5
+// =============================================================================
+// SMC (Smart Money Concepts) - Multi-Timeframe Structure Toolkit
+// 画出: 市场结构(BOS/CHoCH)、订单块(OB)、公允价值缺口(FVG)、流动性区(EQH/EQL)
+// 高周期结构叠加: 4H 与 1D
+// Pine Script v5
+// =============================================================================
+indicator("SMC Multi-TF (4H/1D)", overlay = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// -----------------------------------------------------------------------------
+// Inputs
+// -----------------------------------------------------------------------------
+grpStruct = "市场结构 Market Structure"
+swingLen   = input.int(10, "摆动点强度 (Swing Lookback)", minval = 2, group = grpStruct, tooltip = "左右各多少根K线来确认一个摆动高/低点。值越大结构越大。")
+showBOS    = input.bool(true, "显示 BOS (结构突破)", group = grpStruct)
+showCHoCH  = input.bool(true, "显示 CHoCH (性质转变)", group = grpStruct)
+showSwings = input.bool(true, "显示摆动高低点标签", group = grpStruct)
+
+grpOB = "订单块 Order Blocks"
+showOB    = input.bool(true, "显示订单块 OB", group = grpOB)
+obMax     = input.int(2, "最多保留 OB 数量", minval = 1, maxval = 20, group = grpOB, tooltip = "每个方向最多保留的未回补订单块。")
+bullOBcol = input.color(color.new(color.green, 84), "看涨 OB 颜色", group = grpOB)
+bearOBcol = input.color(color.new(color.red, 84), "看跌 OB 颜色", group = grpOB)
+
+grpFVG = "公允价值缺口 FVG"
+showFVG   = input.bool(true, "显示 FVG", group = grpFVG)
+fvgMax    = input.int(2, "最多保留 FVG 数量", minval = 1, maxval = 30, group = grpFVG)
+fvgMinAtr = input.float(0.25, "最小 FVG 尺寸 (ATR倍数)", minval = 0.0, step = 0.05, group = grpFVG, tooltip = "过滤过小缺口。4H 建议 0.25~0.5。")
+fvgBull   = input.color(color.new(color.teal, 86), "看涨 FVG 颜色", group = grpFVG)
+fvgBear   = input.color(color.new(color.orange, 86), "看跌 FVG 颜色", group = grpFVG)
+
+grpClean = "显示收敛 Cleanup"
+hideMitigated = input.bool(true, "区域被回补后自动移除 (Mitigation)", group = grpClean, tooltip = "收盘价完全穿过 OB/FVG 后删除该矩形。")
+dedupOverlap  = input.bool(true, "全部区域统一去重", group = grpClean, tooltip = "OB 与 FVG 跨类型重叠时也只保留一个，避免叠框。")
+compactZones  = input.bool(true, "紧凑模式：每方向只保留最新区域", group = grpClean, tooltip = "同方向新 OB/FVG 出现时，自动清除旧区间。建议开启。")
+
+grpLiq = "流动性 Liquidity"
+showLiq   = input.bool(true, "显示等高/等低流动性 (EQH/EQL)", group = grpLiq)
+eqLen     = input.int(5, "等高/等低比较窗口", minval = 2, group = grpLiq)
+eqThresh  = input.float(0.1, "等高/等低容差 (ATR倍数)", minval = 0.0, step = 0.05, group = grpLiq)
+
+grpHTF = "高周期叠加 Higher Timeframe"
+showHTF4H = input.bool(true, "叠加 4H 结构关键位", group = grpHTF)
+showHTF1D = input.bool(true, "叠加 1D 结构关键位", group = grpHTF)
+htf4Hcol  = input.color(color.blue,   "4H 关键位颜色", group = grpHTF)
+htf1Dcol  = input.color(color.purple, "1D 关键位颜色", group = grpHTF)
+
+// -----------------------------------------------------------------------------
+// ATR (用于容差)
+// -----------------------------------------------------------------------------
+atr = ta.atr(14)
+
+// -----------------------------------------------------------------------------
+// 摆动点检测 (pivot based)
+// -----------------------------------------------------------------------------
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+
+// 记录最近的摆动高/低点价格与所在bar
+var float lastSwingHigh   = na
+var int   lastSwingHighBar = na
+var float prevSwingHigh   = na
+
+var float lastSwingLow    = na
+var int   lastSwingLowBar  = na
+var float prevSwingLow    = na
+
+if not na(ph)
+    prevSwingHigh    := lastSwingHigh
+    lastSwingHigh    := ph
+    lastSwingHighBar := bar_index - swingLen
+    if showSwings
+        label.new(bar_index - swingLen, ph, "H", style = label.style_label_down, color = color.new(color.red, 100), textcolor = color.red, size = size.tiny)
+
+if not na(pl)
+    prevSwingLow    := lastSwingLow
+    lastSwingLow    := pl
+    lastSwingLowBar := bar_index - swingLen
+    if showSwings
+        label.new(bar_index - swingLen, pl, "L", style = label.style_label_up, color = color.new(color.green, 100), textcolor = color.green, size = size.tiny)
+
+// -----------------------------------------------------------------------------
+// 结构状态与 BOS / CHoCH 检测
+// trendBias: 1 = 看涨结构, -1 = 看跌结构, 0 = 未定
+// -----------------------------------------------------------------------------
+var int trendBias = 0
+
+// CHoCH 事件标记 (供入场信号复用), 每根K线重置
+bool bullCHoCHsig = false
+bool bearCHoCHsig = false
+
+// 用收盘价突破最近摆动高/低点来判定
+bullBreak = not na(lastSwingHigh) and close > lastSwingHigh
+bearBreak = not na(lastSwingLow)  and close < lastSwingLow
+
+// 防止同一水平重复触发: new*Break 只会在突破一个新摆动点的第一根K线上为 true
+var float lastBrokenHigh = na
+var float lastBrokenLow  = na
+newBullBreak = bullBreak and (na(lastBrokenHigh) or lastSwingHigh != lastBrokenHigh)
+newBearBreak = bearBreak and (na(lastBrokenLow) or lastSwingLow != lastBrokenLow)
+
+if newBullBreak
+    isCHoCH = trendBias == -1
+    trendBias := 1
+    lastBrokenHigh := lastSwingHigh
+    bullCHoCHsig := isCHoCH
+    if isCHoCH and showCHoCH
+        line.new(lastSwingHighBar, lastSwingHigh, bar_index, lastSwingHigh, color = color.green, style = line.style_dashed, width = 2)
+        label.new(bar_index, lastSwingHigh, "CHoCH", style = label.style_label_down, color = color.green, textcolor = color.white, size = size.small)
+    else if showBOS
+        line.new(lastSwingHighBar, lastSwingHigh, bar_index, lastSwingHigh, color = color.new(color.green, 30), style = line.style_solid, width = 1)
+        label.new(bar_index, lastSwingHigh, "BOS", style = label.style_label_down, color = color.new(color.green, 30), textcolor = color.white, size = size.tiny)
+
+if newBearBreak
+    isCHoCH = trendBias == 1
+    trendBias := -1
+    lastBrokenLow := lastSwingLow
+    bearCHoCHsig := isCHoCH
+    if isCHoCH and showCHoCH
+        line.new(lastSwingLowBar, lastSwingLow, bar_index, lastSwingLow, color = color.red, style = line.style_dashed, width = 2)
+        label.new(bar_index, lastSwingLow, "CHoCH", style = label.style_label_up, color = color.red, textcolor = color.white, size = size.small)
+    else if showBOS
+        line.new(lastSwingLowBar, lastSwingLow, bar_index, lastSwingLow, color = color.new(color.red, 30), style = line.style_solid, width = 1)
+        label.new(bar_index, lastSwingLow, "BOS", style = label.style_label_up, color = color.new(color.red, 30), textcolor = color.white, size = size.tiny)
+
+// -----------------------------------------------------------------------------
+// 订单块 Order Blocks
+// 看涨OB: 一段下跌后出现的最后一根阴线, 随后价格突破结构向上 (bullBreak)
+// 看跌OB: 一段上涨后出现的最后一根阳线, 随后价格跌破结构向下 (bearBreak)
+// 简化实现: 结构突破时, 回溯找最近的反向蜡烛作为OB
+// -----------------------------------------------------------------------------
+var box[] bullOBs  = array.new_box()
+var box[] bearOBs  = array.new_box()
+var box[] fvgBull_ = array.new_box()
+var box[] fvgBear_ = array.new_box()
+
+f_findLastDownBar() =>
+    idx = 1
+    found = -1
+    for i = 1 to 20
+        if close[i] < open[i]
+            found := i
+            break
+    found
+
+f_findLastUpBar() =>
+    idx = 1
+    found = -1
+    for i = 1 to 20
+        if close[i] > open[i]
+            found := i
+            break
+    found
+
+// 判断新区间是否与数组中已有区间重叠
+f_overlaps(boxArr, top, bot) =>
+    res = false
+    if dedupOverlap and array.size(boxArr) > 0
+        for i = 0 to array.size(boxArr) - 1
+            bx = array.get(boxArr, i)
+            bt = box.get_top(bx)
+            bb = box.get_bottom(bx)
+            if top >= bb and bot <= bt
+                res := true
+                break
+    res
+
+// 全部活跃区域统一去重: OB 与 FVG、同向与反向均不能叠加绘制
+f_overlapsAny(top, bot) =>
+    dedupOverlap and (f_overlaps(bullOBs, top, bot) or f_overlaps(bearOBs, top, bot) or f_overlaps(fvgBull_, top, bot) or f_overlaps(fvgBear_, top, bot))
+
+// 紧凑模式下清理同方向的旧区域，OB 与 FVG 共用一个显示名额
+f_clearBoxes(boxArr) =>
+    i = array.size(boxArr) - 1
+    while i >= 0
+        box.delete(array.get(boxArr, i))
+        array.remove(boxArr, i)
+        i -= 1
+
+f_clearBullZones() =>
+    f_clearBoxes(bullOBs)
+    f_clearBoxes(fvgBull_)
+
+f_clearBearZones() =>
+    f_clearBoxes(bearOBs)
+    f_clearBoxes(fvgBear_)
+
+if showOB and newBullBreak
+    di = f_findLastDownBar()
+    if di >= 0
+        top = high[di]
+        bot = low[di]
+        if compactZones or not f_overlapsAny(top, bot)
+            if compactZones
+                f_clearBullZones()
+            b = box.new(bar_index - di, top, bar_index, bot, border_color = color.green, bgcolor = bullOBcol, extend = extend.none)
+            array.push(bullOBs, b)
+            if array.size(bullOBs) > obMax
+                box.delete(array.shift(bullOBs))
+
+if showOB and newBearBreak
+    ui = f_findLastUpBar()
+    if ui >= 0
+        top = high[ui]
+        bot = low[ui]
+        if compactZones or not f_overlapsAny(top, bot)
+            if compactZones
+                f_clearBearZones()
+            b = box.new(bar_index - ui, top, bar_index, bot, border_color = color.red, bgcolor = bearOBcol, extend = extend.none)
+            array.push(bearOBs, b)
+            if array.size(bearOBs) > obMax
+                box.delete(array.shift(bearOBs))
+
+// --- OB 维护: 右边延伸到当前K线; 被回补则删除 ---
+f_maintainBull(boxArr) =>
+    i = array.size(boxArr) - 1
+    while i >= 0
+        bx = array.get(boxArr, i)
+        if hideMitigated and close < box.get_bottom(bx)
+            box.delete(bx)
+            array.remove(boxArr, i)
+        else
+            box.set_right(bx, bar_index)
+        i -= 1
+
+f_maintainBear(boxArr) =>
+    i = array.size(boxArr) - 1
+    while i >= 0
+        bx = array.get(boxArr, i)
+        if hideMitigated and close > box.get_top(bx)
+            box.delete(bx)
+            array.remove(boxArr, i)
+        else
+            box.set_right(bx, bar_index)
+        i -= 1
+
+f_maintainBull(bullOBs)
+f_maintainBear(bearOBs)
+
+// -----------------------------------------------------------------------------
+// 公允价值缺口 FVG (3根K线失衡)
+// 看涨FVG: low[0] > high[2]  (中间蜡烛留下向上缺口)
+// 看跌FVG: high[0] < low[2]
+// -----------------------------------------------------------------------------
+bullFVG = low > high[2] and (low - high[2]) >= atr * fvgMinAtr
+bearFVG = high < low[2] and (low[2] - high) >= atr * fvgMinAtr
+
+if showFVG and bullFVG and (compactZones or not f_overlapsAny(low, high[2]))
+    if compactZones
+        f_clearBullZones()
+    b = box.new(bar_index - 2, low, bar_index, high[2], border_color = color.new(color.teal, 50), bgcolor = fvgBull, extend = extend.none)
+    array.push(fvgBull_, b)
+    if array.size(fvgBull_) > fvgMax
+        box.delete(array.shift(fvgBull_))
+
+if showFVG and bearFVG and (compactZones or not f_overlapsAny(low[2], high))
+    if compactZones
+        f_clearBearZones()
+    b = box.new(bar_index - 2, low[2], bar_index, high, border_color = color.new(color.orange, 50), bgcolor = fvgBear, extend = extend.none)
+    array.push(fvgBear_, b)
+    if array.size(fvgBear_) > fvgMax
+        box.delete(array.shift(fvgBear_))
+
+// --- FVG 维护: 看涨FVG被向下填补 / 看跌FVG被向上填补 则删除, 否则右延 ---
+f_maintainBull(fvgBull_)
+f_maintainBear(fvgBear_)
+
+// -----------------------------------------------------------------------------
+// 流动性 Liquidity: 等高(EQH) / 等低(EQL)
+// -----------------------------------------------------------------------------
+hh = ta.highest(high, eqLen)
+ll = ta.lowest(low, eqLen)
+tol = atr * eqThresh
+
+eqh = math.abs(high - high[eqLen]) <= tol and high >= hh - tol
+eql = math.abs(low  - low[eqLen])  <= tol and low  <= ll + tol
+
+if showLiq and eqh
+    line.new(bar_index - eqLen, high, bar_index, high, color = color.new(color.red, 40), style = line.style_dotted, width = 1)
+    label.new(bar_index, high, "EQH", style = label.style_none, textcolor = color.red, size = size.tiny)
+
+if showLiq and eql
+    line.new(bar_index - eqLen, low, bar_index, low, color = color.new(color.green, 40), style = line.style_dotted, width = 1)
+    label.new(bar_index, low, "EQL", style = label.style_none, textcolor = color.green, size = size.tiny)
+
+// -----------------------------------------------------------------------------
+// 高周期结构叠加 (4H / 1D)
+// 取高周期最近的摆动高/低点, 画成水平参考线
+// -----------------------------------------------------------------------------
+f_htfSwings(tf) =>
+    hHigh = request.security(syminfo.tickerid, tf, ta.pivothigh(high, swingLen, swingLen), lookahead = barmerge.lookahead_off)
+    hLow  = request.security(syminfo.tickerid, tf, ta.pivotlow(low, swingLen, swingLen), lookahead = barmerge.lookahead_off)
+    [hHigh, hLow]
+
+var float h4High = na
+var float h4Low  = na
+var float d1High = na
+var float d1Low  = na
+
+if showHTF4H
+    [hh4, ll4] = f_htfSwings("240")
+    if not na(hh4)
+        h4High := hh4
+    if not na(ll4)
+        h4Low := ll4
+
+if showHTF1D
+    [hh1, ll1] = f_htfSwings("1D")
+    if not na(hh1)
+        d1High := hh1
+    if not na(ll1)
+        d1Low := ll1
+
+var line h4HighLine = na
+var line h4LowLine  = na
+var line d1HighLine = na
+var line d1LowLine  = na
+
+if barstate.islast
+    if showHTF4H
+        line.delete(h4HighLine)
+        line.delete(h4LowLine)
+        if not na(h4High)
+            h4HighLine := line.new(bar_index - 50, h4High, bar_index + 10, h4High, color = htf4Hcol, style = line.style_dashed, width = 1)
+            label.new(bar_index + 10, h4High, "4H High", style = label.style_label_left, color = color.new(htf4Hcol, 70), textcolor = htf4Hcol, size = size.small)
+        if not na(h4Low)
+            h4LowLine := line.new(bar_index - 50, h4Low, bar_index + 10, h4Low, color = htf4Hcol, style = line.style_dashed, width = 1)
+            label.new(bar_index + 10, h4Low, "4H Low", style = label.style_label_left, color = color.new(htf4Hcol, 70), textcolor = htf4Hcol, size = size.small)
+    if showHTF1D
+        line.delete(d1HighLine)
+        line.delete(d1LowLine)
+        if not na(d1High)
+            d1HighLine := line.new(bar_index - 50, d1High, bar_index + 10, d1High, color = htf1Dcol, style = line.style_solid, width = 2)
+            label.new(bar_index + 10, d1High, "1D High", style = label.style_label_left, color = color.new(htf1Dcol, 70), textcolor = htf1Dcol, size = size.small)
+        if not na(d1Low)
+            d1LowLine := line.new(bar_index - 50, d1Low, bar_index + 10, d1Low, color = htf1Dcol, style = line.style_solid, width = 2)
+            label.new(bar_index + 10, d1Low, "1D Low", style = label.style_label_left, color = color.new(htf1Dcol, 70), textcolor = htf1Dcol, size = size.small)
+
+// -----------------------------------------------------------------------------
+// 入场信号 Entry Signals
+// 逻辑: 高周期趋势过滤 + 价格回踩 OB/FVG 区域 + LTF 出现 CHoCH 确认
+// -----------------------------------------------------------------------------
+grpEntry = "入场信号 Entry"
+showEntry       = input.bool(true, "显示入场信号", group = grpEntry)
+useTrendFilt    = input.bool(true, "启用高周期趋势过滤", group = grpEntry)
+trendTF         = input.string("1D", "趋势过滤周期", options = ["240", "1D"], group = grpEntry)
+trendEmaLen     = input.int(50, "趋势过滤 EMA 长度", minval = 5, group = grpEntry)
+confirmBars     = input.int(5, "回踩后允许确认的K线数", minval = 1, maxval = 30, group = grpEntry)
+entryCooldown   = input.int(10, "同向信号最小间隔 (K线)", minval = 0, maxval = 100, group = grpEntry)
+slAtrBuffer     = input.float(0.3, "止损缓冲 (ATR倍数)", minval = 0.0, step = 0.1, group = grpEntry)
+rrRatio         = input.float(2.0, "盈亏比 RR", minval = 0.5, step = 0.5, group = grpEntry)
+showTradeZones  = input.bool(true, "显示止损/止盈区间", group = grpEntry)
+projectionBars  = input.int(20, "止盈止损区间延伸 (K线)", minval = 5, maxval = 100, group = grpEntry)
+
+// 高周期趋势方向
+htfBull = request.security(syminfo.tickerid, trendTF, close > ta.ema(close, trendEmaLen), lookahead = barmerge.lookahead_off)
+
+// 价格是否触及数组中任一区域
+f_touching(boxArr) =>
+    res = false
+    if array.size(boxArr) > 0
+        for i = 0 to array.size(boxArr) - 1
+            bx = array.get(boxArr, i)
+            if low <= box.get_top(bx) and high >= box.get_bottom(bx)
+                res := true
+                break
+    res
+
+touchBullZone = f_touching(bullOBs) or f_touching(fvgBull_)
+touchBearZone = f_touching(bearOBs) or f_touching(fvgBear_)
+recentBullTouch = not na(ta.barssince(touchBullZone)) and ta.barssince(touchBullZone) <= confirmBars
+recentBearTouch = not na(ta.barssince(touchBearZone)) and ta.barssince(touchBearZone) <= confirmBars
+
+// 入场: 回踩有效区域后，以 CHoCH 确认，并顺 4H/1D 趋势方向
+longSig  = bullCHoCHsig and recentBullTouch and (not useTrendFilt or htfBull)
+shortSig = bearCHoCHsig and recentBearTouch and (not useTrendFilt or not htfBull)
+longStop = not na(lastSwingLow)  ? lastSwingLow  - atr * slAtrBuffer : na
+shortStop = not na(lastSwingHigh) ? lastSwingHigh + atr * slAtrBuffer : na
+longRisk = close - longStop
+shortRisk = shortStop - close
+
+var int lastEntryBar = na
+cooldownPassed = na(lastEntryBar) or bar_index - lastEntryBar >= entryCooldown
+longEntry  = barstate.isconfirmed and longSig  and not na(longStop)  and longRisk  > syminfo.mintick and cooldownPassed
+shortEntry = barstate.isconfirmed and shortSig and not na(shortStop) and shortRisk > syminfo.mintick and cooldownPassed
+
+if longEntry or shortEntry
+    lastEntryBar := bar_index
+
+plotshape(showEntry and longEntry, title = "SMC 做多入场", style = shape.labelup, location = location.belowbar, color = color.lime, text = "LONG", textcolor = color.white, size = size.small)
+plotshape(showEntry and shortEntry, title = "SMC 做空入场", style = shape.labeldown, location = location.abovebar, color = color.red, text = "SHORT", textcolor = color.white, size = size.small)
+
+// 最新一笔交易的风险回报区：红色 = 入场至止损，绿色 = 入场至止盈
+var box activeRiskBox = na
+var box activeRewardBox = na
+var line activeEntryLine = na
+var line activeStopLine = na
+var line activeTargetLine = na
+var label activeTradeLabel = na
+
+if showEntry and showTradeZones and (longEntry or shortEntry)
+    if not na(activeRiskBox)
+        box.delete(activeRiskBox)
+    if not na(activeRewardBox)
+        box.delete(activeRewardBox)
+    if not na(activeEntryLine)
+        line.delete(activeEntryLine)
+    if not na(activeStopLine)
+        line.delete(activeStopLine)
+    if not na(activeTargetLine)
+        line.delete(activeTargetLine)
+    if not na(activeTradeLabel)
+        label.delete(activeTradeLabel)
+
+    entryPrice = close
+    isLong = longEntry
+    stopPrice = isLong ? longStop : shortStop
+    targetPrice = isLong ? entryPrice + longRisk * rrRatio : entryPrice - shortRisk * rrRatio
+    rightBar = bar_index + projectionBars
+    activeRiskBox := box.new(bar_index, math.max(entryPrice, stopPrice), rightBar, math.min(entryPrice, stopPrice), border_color = color.new(color.red, 20), bgcolor = color.new(color.red, 85))
+    activeRewardBox := box.new(bar_index, math.max(entryPrice, targetPrice), rightBar, math.min(entryPrice, targetPrice), border_color = color.new(color.lime, 20), bgcolor = color.new(color.lime, 85))
+    activeEntryLine := line.new(bar_index, entryPrice, rightBar, entryPrice, color = color.yellow, style = line.style_dashed, width = 1)
+    activeStopLine := line.new(bar_index, stopPrice, rightBar, stopPrice, color = color.red, style = line.style_dotted, width = 1)
+    activeTargetLine := line.new(bar_index, targetPrice, rightBar, targetPrice, color = color.lime, style = line.style_dotted, width = 1)
+    activeTradeLabel := label.new(bar_index, entryPrice, isLong ? "LONG\nEntry" : "SHORT\nEntry", style = isLong ? label.style_label_up : label.style_label_down, color = isLong ? color.lime : color.red, textcolor = color.white, size = size.small)
+
+// -----------------------------------------------------------------------------
+// 顶部信息面板: 当前结构方向
+// -----------------------------------------------------------------------------
+var table info = table.new(position.top_right, 1, 2, border_width = 1)
+if barstate.islast
+    biasTxt = trendBias == 1 ? "看涨 Bullish" : trendBias == -1 ? "看跌 Bearish" : "中性 Neutral"
+    biasCol = trendBias == 1 ? color.green : trendBias == -1 ? color.red : color.gray
+    table.cell(info, 0, 0, "SMC 当前结构", text_color = color.white, bgcolor = color.new(color.black, 20), text_size = size.small)
+    table.cell(info, 0, 1, biasTxt, text_color = color.white, bgcolor = color.new(biasCol, 20), text_size = size.small)
+
+// -----------------------------------------------------------------------------
+// 报警
+// -----------------------------------------------------------------------------
+alertcondition(newBullBreak, "看涨结构突破 BOS/CHoCH", "价格向上突破结构")
+alertcondition(newBearBreak, "看跌结构突破 BOS/CHoCH", "价格向下跌破结构")
+alertcondition(longEntry, "SMC 做多入场信号", "回踩OB/FVG + CHoCH确认。图中已标出入场、止损和止盈区间。")
+alertcondition(shortEntry, "SMC 做空入场信号", "回踩OB/FVG + CHoCH确认。图中已标出入场、止损和止盈区间。")
